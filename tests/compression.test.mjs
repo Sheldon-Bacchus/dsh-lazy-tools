@@ -11,7 +11,7 @@ const accepted = { kind: 'accept', additionalContexts: [{ role: 'user', content:
 const ticket = text => text.match(/query:"([a-f\d]{24})"/)?.[1]
 function fixture(config, saved) {
   const agent = { session: { id: 's1' } }
-  const scope = new Map(['bash', 'ops_bash', 'toolbox', 'run_tests', 'weather', 'read', 'ui_render', 'build_log'].map(name => [name, { name }]))
+  const scope = new Map(['bash', 'pwsh', 'ops_bash', 'toolbox', 'run_tests', 'weather', 'read', 'ui_render', 'build_log'].map(name => [name, { name }]))
   const policy = createCompression({ toolName: 'toolbox', config, saved,
     resolve: name => scope.get(name), protectedTool: name => name === 'ui_render' })
   const exec = (name = 'bash', extra) => ({ name, agent, token: Symbol('dispatch'), arguments: { command: 'bun test' }, ...extra })
@@ -453,5 +453,30 @@ test('include lists are exact, exclusions win and invalid settings do not break 
   assert.throws(() => compressionSettings({ ...saved, minChars: 255 }))
   assert.equal(fixture({ compressOutputs: false }, saved).policy.snapshot().enabled, false)
   assert.equal(fixture({ compressionMinChars: -1 }).policy.snapshot().locked, true)
+  policy.dispose()
+})
+
+test('pwsh classifies only plain single commands and supports compression with recall', async () => {
+  for (const [command, kind] of [
+    ['git status', 'status'], ['git log -12', 'log'], ['git -C "C:\\repo path" diff', 'diff'],
+    ['  bun test tests/  ', 'tests'], ['npm test', 'tests'], ['cargo test', 'tests'],
+    ['go test ./...', 'tests'], ['pnpm run lint', 'lint'], ['npm run build', 'build'],
+    ['rg hello src', 'matches'], ['git grep test', 'matches'],
+  ]) assert.equal(outputKind('pwsh', { command }), kind, command)
+  for (const command of [
+    '', 'Get-ChildItem', 'Select-String foo src', 'git log | Select-Object -First 20',
+    'git log | head -n 40', 'cd lib && git log -5', 'Set-Location lib; git status',
+    '$env:CI=1; bun test', 'bun test > out.txt', 'git diff $(echo arg)',
+    'npm test &', 'npm test\ngit status', 'git log --format=%H', 'rg --json foo',
+    'Get-Content a.txt | ForEach-Object { $_ }', '@("a","b")',
+  ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
+  const { policy, exec, emit } = fixture()
+  const call = exec('pwsh', { arguments: { command: 'bun test tests/' } })
+  const out = await emit(call, result(tests))
+  assert.match(out.text, /\[90 passing test lines collapsed\]/)
+  const id = ticket(out.text)
+  assert.ok(id)
+  assert.equal(policy.recall(exec('pwsh'), id).text, tests)
+  assert.equal(policy.snapshot().rows[0].tool, 'pwsh')
   policy.dispose()
 })
